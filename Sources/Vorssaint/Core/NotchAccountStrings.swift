@@ -74,6 +74,9 @@ struct NotchAccountStrings {
     var notSignedInNote: String { "\(notSignedIn)\(signInByTap)" }
     func removeConfirm(_ login: String) -> String { String(format: removeConfirmFormat, login) }
     func autoSwap(_ provider: String) -> String { String(format: autoSwapFormat, provider) }
+    /// Each provider's automatic swap row, as properties Settings search can list.
+    var autoSwapClaude: String { autoSwap(AgentProvider.claude.displayName) }
+    var autoSwapCodex: String { autoSwap(AgentProvider.codex.displayName) }
     func signInAgainTo(_ login: String) -> String { String(format: signInAgainToFormat, login) }
     func renewHint(_ email: String) -> String { String(format: renewHintFormat, email) }
 
@@ -115,6 +118,8 @@ extension FeatureStrings {
     static func notchAccounts(_ language: AppLanguage) -> NotchAccountStrings {
         switch language {
         case .enUS: return .enUS
+        // local-build only: the AI Accounts PR has no Arabic table yet.
+        case .ar: return .enUS
         case .ptBR: return .ptBR
         case .es: return .es
         case .sk: return .sk
@@ -129,8 +134,6 @@ extension FeatureStrings {
         case .zhHans: return .zhHans
         case .zhTW: return .zhTW
         case .zhHK: return .zhHK
-        // local-build only: Arabic arrives with #2992, the Agent Accounts catalog has no table yet.
-        case .ar: return .enUS
         }
     }
 }

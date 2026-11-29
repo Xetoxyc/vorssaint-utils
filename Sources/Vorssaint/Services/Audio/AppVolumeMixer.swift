@@ -6,6 +6,7 @@ import AppKit
 import AudioToolbox
 import Combine
 import CoreAudio
+import CoreAudioTapCompat
 import Darwin
 
 struct MixerOutputDevice: Identifiable, Equatable {
@@ -14,6 +15,7 @@ struct MixerOutputDevice: Identifiable, Equatable {
     let name: String
     let isDefault: Bool
     let isHeadphones: Bool
+    let isAirPlay: Bool
     let canBeDefaultOutput: Bool
     let canBeDefaultSystemOutput: Bool
     let priorityTier: MixerRoutingSupport.PriorityTier
@@ -82,10 +84,30 @@ final class AppVolumeMixer: ObservableObject {
 
     @Published private(set) var apps: [MixerApp] = []
     @Published private(set) var outputDevices: [MixerOutputDevice] = []
-    @Published private(set) var currentOutputDeviceUID: String?
+    @Published private(set) var currentOutputDeviceUID: String? {
+        didSet {
+            if currentOutputDeviceUID != oldValue, outputControlDeviceID != nil {
+                removeOutputControlListeners()
+            }
+        }
+    }
     @Published private(set) var currentSystemSoundOutputDeviceUID: String?
     @Published private(set) var systemOutputVolume: Double?
     @Published private(set) var systemOutputMuted: Bool?
+    @Published private(set) var canToggleOutputMute = false
+    /// A USB output can have a working slider with only a virtual main volume.
+    private var volumeStepsNeedNativeKeys = false
+    /// The output's volume and mute as CoreAudio reports them. The published
+    /// pair above shows the monitor's speakers instead while one carries the
+    /// sound; see `republishSystemOutput()`.
+    private var coreAudioOutputVolume: Double? = nil { didSet { republishSystemOutput() } }
+    private var coreAudioOutputMuted: Bool? = nil { didSet { republishSystemOutput() } }
+    /// The monitor whose speakers carry the sound, when its speakers are on and
+    /// macOS cannot set that output's volume. Kept current by the brightness service.
+    private(set) var monitorOutput: BrightnessSupport.MonitorSpeakerOutput? = nil {
+        didSet { republishSystemOutput() }
+    }
+
     @Published private(set) var outputSwitchError: String?
     /// Set when tap creation fails with a permission error, so the panel can
     /// point at the System Audio Recording consent.
@@ -144,11 +166,14 @@ final class AppVolumeMixer: ObservableObject {
     /// Running-state listeners per live process object, kept so every
     /// registration can be removed when the process disappears.
     private var runningListeners: [AudioObjectID: Set<AudioObjectPropertySelector>] = [:]
-    /// Volume and mute belong to the current output device, not the HAL's
-    /// system object, so these listeners move whenever that device changes.
-    private var outputControlListenerDevice: AudioObjectID?
+    /// The default in the last accepted snapshot, even when subscriptions failed.
+    private var outputControlDeviceID: AudioObjectID?
     private var outputControlListenerAddresses: [AudioObjectPropertyAddress] = []
+    private var outputControlListenerDevice: AudioObjectID? {
+        outputControlListenerAddresses.isEmpty ? nil : outputControlDeviceID
+    }
     private var outputControlRefreshGeneration = 0
+    private var nativeKeyReadGeneration: Int?
     private var stopped = false
     /// Waking can invalidate a live tap without an audio notification, so it
     /// requests a fresh snapshot and restarts the render observations.
@@ -174,12 +199,19 @@ final class AppVolumeMixer: ObservableObject {
     /// Deliberately not `buildQueue`: creating a tap and its aggregate device
     /// takes far longer than reading a property, and the panel must never wait
     /// behind one to learn which devices exist.
+    enum OutputKeyResult: Equatable {
+        case applied, superseded, unconfirmed, fallback
+        var handled: Bool { self != .fallback }
+    }
+
     private struct OutputAdjustment {
         let device: AudioObjectID
         let lifetime: UUID
+        let keyGeneration: Int
         var volume: Double?
         var muted: Bool?
-        var completion: (Bool) -> Void
+        var step: OutputStep?
+        var completion: (OutputKeyResult) -> Void
     }
     private var pendingOutputAdjustment: OutputAdjustment?
     private var outputWriteInFlight: OutputAdjustment?
@@ -187,18 +219,31 @@ final class AppVolumeMixer: ObservableObject {
     /// `level` toggles mute.
     private struct OutputStep {
         let level: ((Double) -> Double)?
-        let completion: (Bool) -> Void
+        let completion: (OutputKeyResult) -> Void
+    }
+    private struct OutputKeyWrite {
+        let adjustment: OutputAdjustment
+        let expectedVolume: Double?
+        var volumeTolerance: Double = 0.0001
+        let muted: Bool?
+        let volumeWritten: Bool
+        var muteWritten = false
     }
     private var queuedOutputSteps: [OutputStep] = []
     private var outputStepReadInFlight = false
     private var outputStepReadGeneration = 0
-    /// The level the last volume key asked for and the reading it stepped
-    /// from. An output with coarse steps rounds a step narrower than its own
-    /// back to that reading, and stepping from the reading again would hold
-    /// it there for good.
-    private var lastOutputStep: (device: AudioObjectID, lifetime: UUID, from: Double, to: Double)?
     private let outputControlLock = NSLock()
     private var outputControlLifetime = UUID()
+    var currentOutputControlLifetime: UUID {
+        outputControlLock.withLock { outputControlLifetime }
+    }
+    private var outputKeyGeneration = 0
+    var currentOutputKeyGeneration: Int {
+        outputControlLock.withLock { outputKeyGeneration }
+    }
+    /// Protected by outputControlLock. Volume and mute share native ordering
+    /// once a hardware write or conversion has fallen back for this lifetime.
+    private var nativeOutputKeyLifetime: UUID?
     private let halQueue = DispatchQueue(label: "com.vorssaint.utils.mixer.hal", qos: .userInitiated)
 
     private init() {}
@@ -310,8 +355,9 @@ final class AppVolumeMixer: ObservableObject {
         if !outputDevices.isEmpty { outputDevices = [] }
         if currentOutputDeviceUID != nil { currentOutputDeviceUID = nil }
         if currentSystemSoundOutputDeviceUID != nil { currentSystemSoundOutputDeviceUID = nil }
-        if systemOutputVolume != nil { systemOutputVolume = nil }
-        if systemOutputMuted != nil { systemOutputMuted = nil }
+        if coreAudioOutputVolume != nil { coreAudioOutputVolume = nil }
+        if coreAudioOutputMuted != nil { coreAudioOutputMuted = nil }
+        refreshMonitorOutput()
         if outputSwitchError != nil { outputSwitchError = nil }
         if needsPermission { needsPermission = false }
         processMonitoringEnabled = false
@@ -379,9 +425,7 @@ final class AppVolumeMixer: ObservableObject {
     }
 
     private func subscribeToOutputControls(of device: AudioObjectID?) {
-        guard outputControlListenerDevice != device else { return }
-        removeOutputControlListeners()
-        guard let device else { return }
+        guard let device, outputControlListenerDevice == nil else { return }
 
         let selectors = Self.outputVolumeSelectors + [kAudioDevicePropertyMute]
         for selector in selectors {
@@ -395,9 +439,6 @@ final class AppVolumeMixer: ObservableObject {
                 outputControlListenerAddresses.append(address)
             }
         }
-        if !outputControlListenerAddresses.isEmpty {
-            outputControlListenerDevice = device
-        }
     }
 
     private func removeOutputControlListeners() {
@@ -408,32 +449,39 @@ final class AppVolumeMixer: ObservableObject {
                                                   listenerClient)
             }
         }
-        outputControlListenerDevice = nil
+        outputControlDeviceID = nil
+        volumeStepsNeedNativeKeys = false
         outputControlListenerAddresses.removeAll()
         outputControlRefreshGeneration &+= 1
         outputControlLock.withLock { outputControlLifetime = UUID() }
         let pending = pendingOutputAdjustment
         pendingOutputAdjustment = nil
         // Superseded keys are handled: replaying them would adjust the new output.
-        pending?.completion(true)
+        pending?.completion(.superseded)
         outputStepReadInFlight = false
-        lastOutputStep = nil
-        settleQueuedOutputSteps(handled: true)
+        settleQueuedOutputSteps(result: .superseded)
     }
 
-    private func scheduleOutputControlRefresh(for device: AudioObjectID) {
-        guard listenerInstalled, outputControlListenerDevice == device else { return }
+    private func scheduleOutputControlRefresh(for device: AudioObjectID, unobservedKey: Bool = false) {
+        guard listenerInstalled, outputControlDeviceID == device else { return }
         outputControlRefreshGeneration &+= 1
         let generation = outputControlRefreshGeneration
+        nativeKeyReadGeneration = unobservedKey ? generation : nil
+        let baseline = unobservedKey ? (coreAudioOutputVolume, coreAudioOutputMuted) : nil
         // A drag and the volume keys can emit several properties for each
-        // step. Read once after the burst so an older callback cannot pull the
-        // slider back while a newer value is already on screen.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+        // step. Coalesce their reads so an older callback cannot pull the slider back.
+        readOutputControls(for: device, generation: generation, after: 0.03, retryIfUnchanged: baseline)
+    }
+
+    private func readOutputControls(for device: AudioObjectID, generation: Int, after delay: TimeInterval,
+                                    retryIfUnchanged baseline: (volume: Double?, muted: Bool?)? = nil) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self,
                   self.listenerInstalled,
-                  self.outputControlListenerDevice == device,
+                  self.outputControlDeviceID == device,
                   self.outputControlRefreshGeneration == generation else { return }
             self.halQueue.async { [weak self] in
+                guard Self.defaultOutputDeviceID() == device else { return }
                 let volume = Self.hasSettableOutputVolume(for: device)
                     ? Self.outputVolume(for: device).map(Double.init)
                     : nil
@@ -441,9 +489,18 @@ final class AppVolumeMixer: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self,
                           self.listenerInstalled,
-                          self.outputControlListenerDevice == device,
+                          self.outputControlDeviceID == device,
                           self.outputControlRefreshGeneration == generation else { return }
                     self.applyOutputControls(volume: volume, muted: muted)
+                    guard self.nativeKeyReadGeneration == generation,
+                          self.outputControlRefreshGeneration == generation else { return }
+                    // A USB driver can accept the native press after the first
+                    // read. Take one later sample while the same press is current.
+                    if let baseline, baseline.volume == volume, baseline.muted == muted {
+                        self.readOutputControls(for: device, generation: generation, after: 0.32)
+                    } else {
+                        self.nativeKeyReadGeneration = nil
+                    }
                 }
             }
         }
@@ -519,81 +576,171 @@ final class AppVolumeMixer: ObservableObject {
 
     // MARK: - Volume API (panel)
 
+    /// Whether the output in use is a monitor's own speakers. The panel and the
+    /// volume keys then work on the monitor's level instead of CoreAudio's.
+    var outputIsMonitorSpeakers: Bool { monitorOutput != nil }
+
+    /// Main thread. A physical key must not overtake an earlier HAL write or
+    /// the native events that its completion still has to post.
+    func prefersNativeOutputKey(_ key: PreciseVolumeMediaKey) -> Bool {
+        guard key != .play, !outputIsMonitorSpeakers, outputControlDeviceID != nil,
+              queuedOutputSteps.isEmpty, !outputStepReadInFlight,
+              outputWriteInFlight == nil, pendingOutputAdjustment == nil else { return false }
+        return (volumeStepsNeedNativeKeys && coreAudioOutputVolume != nil && key.rollerDirection != nil)
+            || outputControlLock.withLock { nativeOutputKeyLifetime == outputControlLifetime }
+    }
+
+    /// Native presses pass through the tap before macOS updates the output.
+    /// If this control has no listener, collect its actual level after the press.
+    func refreshNativeKeyLevelIfUnobserved(_ key: PreciseVolumeMediaKey) {
+        guard key != .play, let device = outputControlDeviceID else { return }
+        let observed = outputControlListenerAddresses.contains { address in
+            if key == .mute { return address.mSelector == kAudioDevicePropertyMute }
+            if volumeStepsNeedNativeKeys {
+                return address.mSelector == kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+            }
+            return Self.outputVolumeSelectors.contains(address.mSelector)
+        }
+        if observed { cancelUnobservedNativeKeyRead() }
+        else { scheduleOutputControlRefresh(for: device, unobservedKey: true) }
+    }
+
+    private func cancelUnobservedNativeKeyRead() {
+        guard nativeKeyReadGeneration == outputControlRefreshGeneration else { return }
+        nativeKeyReadGeneration = nil
+        outputControlRefreshGeneration &+= 1
+    }
+
+    /// Reads which monitor, if any, carries the sound. The brightness service
+    /// calls this when its display list or the default output changes. Main
+    /// thread only.
+    func refreshMonitorOutput() {
+        let next = BrightnessService.shared.monitorSpeakerOutput()
+        if next != monitorOutput { monitorOutput = next }
+    }
+
+    /// The published pair shows the monitor's levels while it carries the sound
+    /// and CoreAudio's otherwise. A monitor at zero without a recoverable
+    /// mute state publishes no mute control.
+    private func republishSystemOutput() {
+        let volume: Double?
+        let muted: Bool?
+        if let monitor = monitorOutput {
+            volume = monitor.volume
+            muted = monitor.muted
+        } else {
+            volume = coreAudioOutputVolume
+            muted = coreAudioOutputMuted
+        }
+        if systemOutputVolume != volume { systemOutputVolume = volume }
+        if systemOutputMuted != muted { systemOutputMuted = muted }
+        let canToggle = monitorOutput?.canToggleMute ?? (muted != nil)
+        if canToggleOutputMute != canToggle { canToggleOutputMute = canToggle }
+    }
+
     /// UI feedback is immediate; one HAL write runs at a time and a burst
     /// retains only its newest requested level. Device changes never inherit
-    /// a write intended for the previous output.
+    /// a write intended for the previous output. A monitor's speakers take the
+    /// request on the brightness queue instead.
     func requestOutputAdjustment(volume: Double? = nil, muted: Bool? = nil,
                                  completion: @escaping (Bool) -> Void = { _ in }) {
+        if let monitor = monitorOutput {
+            guard volume?.isFinite != false else { completion(false); return }
+            BrightnessService.shared.requestSpeakers(.set(volume: volume, muted: muted),
+                                                     target: monitor.target, completion: completion)
+            return
+        }
+        enqueueOutputAdjustment(volume: volume, muted: muted) { completion($0.handled) }
+    }
+
+    private func enqueueOutputAdjustment(volume: Double? = nil, muted: Bool? = nil,
+                                         step: OutputStep? = nil,
+                                         completion: @escaping (OutputKeyResult) -> Void) {
         guard let device = outputControlListenerDevice,
               volume?.isFinite != false,
-              volume == nil || systemOutputVolume != nil,
-              muted == nil || systemOutputMuted != nil else { completion(false); return }
+              volume == nil || coreAudioOutputVolume != nil,
+              muted == nil || coreAudioOutputMuted != nil else { completion(.fallback); return }
         // A direct control change supersedes keys pressed before it. The HAL
         // read for those keys may still finish later, so invalidate its value.
-        outputStepReadGeneration &+= 1
-        settleQueuedOutputSteps(handled: true)
-        // A key records its own step again right after this.
-        lastOutputStep = nil
+        if step == nil {
+            outputStepReadGeneration &+= 1
+            outputControlLock.withLock { outputKeyGeneration &+= 1 }
+            settleQueuedOutputSteps(result: .superseded)
+        }
         outputControlRefreshGeneration &+= 1
         let previous = pendingOutputAdjustment
         var adjustment = previous ?? OutputAdjustment(device: device,
-            lifetime: outputControlLock.withLock { outputControlLifetime }, completion: completion)
+            lifetime: outputControlLock.withLock { outputControlLifetime },
+            keyGeneration: outputControlLock.withLock { outputKeyGeneration }, completion: completion)
         adjustment.completion = completion
+        adjustment.step = step
         if let volume {
             let value = min(1, max(0, volume))
             adjustment.volume = value
-            systemOutputVolume = value
+            if step == nil { coreAudioOutputVolume = value }
             // Many outputs still play faintly at a scalar of zero; macOS mutes
             // there, so do the same. A level the percent labels show as 0%
             // counts: a key steps from the level the output reports, so a
             // coarse step from a hair above one step lands just above zero.
-            if systemOutputMuted != nil, muted == nil {
+            if coreAudioOutputMuted != nil, muted == nil {
                 let mutes = MixerRoutingSupport.mutesOutput(atVolume: value)
                 adjustment.muted = mutes
-                systemOutputMuted = mutes
+                if step == nil { coreAudioOutputMuted = mutes }
             }
         }
-        if let muted { adjustment.muted = muted; systemOutputMuted = muted }
+        if let muted {
+            adjustment.muted = muted
+            if step == nil { coreAudioOutputMuted = muted }
+        }
         pendingOutputAdjustment = adjustment
-        previous?.completion(true)
+        previous?.completion(.superseded)
         drainOutputAdjustment()
     }
 
-    /// A volume key steps from the level the output reports now, not from the
-    /// last published reading: after sleep an output can come back at another
-    /// level without notifying, and stepping from the stale reading left the
-    /// island at 21% while the speakers played at 2%. Keys pressed while that
-    /// read runs queue behind it, and keys during this app's own write carry on
-    /// from the level already requested. So does the key after a step the
-    /// output rounded back to where it was, as one with 3 dB steps does with a
-    /// sixteenth. `level` receives the audible level (0 while muted) and
-    /// returns the one to set.
-    func requestOutputStep(level: @escaping (Double) -> Double,
-                           completion: @escaping (Bool) -> Void = { _ in }) {
+    /// A key reads the output before stepping. Keys wait for the previous
+    /// write and its readback, so a USB device's rounded level becomes the
+    /// starting point for the next press. `level` receives zero while muted.
+    func requestOutputStep(level: @escaping (Double) -> Double, raises: Bool = false,
+                           completion: @escaping (OutputKeyResult) -> Void = { _ in }) {
+        if let monitor = monitorOutput {
+            BrightnessService.shared.requestSpeakers(.step(levels: [level], raises: raises),
+                                                     target: monitor.target, requiresKeys: true) {
+                completion($0 ? .applied : .unconfirmed)
+            }
+            return
+        }
         enqueueOutputKey(OutputStep(level: level, completion: completion),
-                         isAvailable: systemOutputVolume != nil)
+                         isAvailable: coreAudioOutputVolume != nil)
     }
 
     /// The mute key rides the same read and queue as the volume keys, so it
-    /// toggles the state the output reports now (a stale reading asked for the
-    /// state already in place and the key did nothing), and a volume key right
-    /// after it steps from the level that one read fetched.
-    func requestOutputMuteToggle(completion: @escaping (Bool) -> Void = { _ in }) {
+    /// toggles the state the output reports now. A following volume key waits
+    /// for that toggle and then reads the resulting audible level.
+    func requestOutputMuteToggle(completion: @escaping (OutputKeyResult) -> Void = { _ in }) {
+        if let monitor = monitorOutput {
+            guard monitor.canToggleMute else { completion(.fallback); return }
+            BrightnessService.shared.requestSpeakers(.toggleMute, target: monitor.target, requiresKeys: true) {
+                completion($0 ? .applied : .unconfirmed)
+            }
+            return
+        }
         enqueueOutputKey(OutputStep(level: nil, completion: completion),
-                         isAvailable: systemOutputMuted != nil)
+                         isAvailable: coreAudioOutputMuted != nil)
     }
 
     private func enqueueOutputKey(_ step: OutputStep, isAvailable: Bool) {
-        guard let device = outputControlListenerDevice, isAvailable else {
-            step.completion(false)
+        guard outputControlListenerDevice != nil, isAvailable else {
+            step.completion(.fallback)
             return
         }
         queuedOutputSteps.append(step)
-        guard !outputStepReadInFlight else { return }
-        guard !hasCurrentOutputAdjustment else {
-            applyQueuedOutputSteps()
-            return
-        }
+        readOutputForQueuedKeys()
+    }
+
+    private func readOutputForQueuedKeys() {
+        guard let device = outputControlListenerDevice, !queuedOutputSteps.isEmpty,
+              !outputStepReadInFlight else { return }
+        guard !hasCurrentOutputAdjustment else { return }
         outputStepReadInFlight = true
         let readGeneration = outputStepReadGeneration
         let lifetime = outputControlLock.withLock { outputControlLifetime }
@@ -612,17 +759,9 @@ final class AppVolumeMixer: ObservableObject {
                 guard current else { return }
                 self.outputStepReadInFlight = false
                 guard isDefault else {
-                    // The keys were meant for an output that has since been
-                    // replaced, as headphones taking over. Replaying a volume
-                    // key natively would step the new output a full step per
-                    // press, so those settle as handled, the way a pending
-                    // adjustment does when its output changes. A native mute
-                    // is the same toggle, so mute keys go back to the system
-                    // and still mute what now plays. The mixer resubscribes
-                    // to that output.
-                    let steps = self.queuedOutputSteps
-                    self.queuedOutputSteps.removeAll()
-                    for step in steps { step.completion(step.level != nil) }
+                    // Both mute and volume belong to the output that was
+                    // selected when pressed. Never replay either on its replacement.
+                    self.settleQueuedOutputSteps(result: .superseded)
                     if current { self.scheduleListenerRefresh() }
                     return
                 }
@@ -633,69 +772,39 @@ final class AppVolumeMixer: ObservableObject {
                 let superseded = self.outputStepReadGeneration != readGeneration
                 let fresh = !superseded && !self.hasCurrentOutputAdjustment
                 if fresh {
-                    if self.systemOutputVolume != volume { self.systemOutputVolume = volume }
-                    if self.systemOutputMuted != muted { self.systemOutputMuted = muted }
+                    if self.coreAudioOutputVolume != volume { self.coreAudioOutputVolume = volume }
+                    if self.coreAudioOutputMuted != muted { self.coreAudioOutputMuted = muted }
                 }
-                self.applyQueuedOutputSteps(reading: fresh ? volume : nil)
+                self.applyQueuedOutputSteps()
             }
         }
     }
 
-    private func settleQueuedOutputSteps(handled: Bool) {
+    private func settleQueuedOutputSteps(result: OutputKeyResult) {
         let steps = queuedOutputSteps
         queuedOutputSteps.removeAll()
-        for step in steps { step.completion(handled) }
+        for step in steps { step.completion(result) }
     }
 
-    /// `reading` is the output's own level, when these keys have just read it.
-    private func applyQueuedOutputSteps(reading: Double? = nil) {
-        let steps = queuedOutputSteps
-        queuedOutputSteps.removeAll()
-        var reading = reading
-        for step in steps {
-            if let level = step.level {
-                guard let volume = systemOutputVolume else {
-                    step.completion(false)
-                    continue
-                }
-                // Still at the level the last key stepped from, the output
-                // rounded that step back: go on from the level it asked for.
-                let start = reading.flatMap { roundedBackStepLevel($0, continuing: level) } ?? volume
-                let from = reading ?? lastOutputStep?.from ?? volume
-                let target = level(systemOutputMuted == true ? 0 : start)
-                requestOutputAdjustment(volume: target) { [weak self] applied in
-                    // A step the output refused carries nothing over.
-                    if !applied, self?.lastOutputStep?.to == target { self?.lastOutputStep = nil }
-                    step.completion(applied)
-                }
-                rememberOutputStep(from: from, to: target)
-                // Keys after the first in a burst continue from this one.
-                reading = nil
-            } else {
-                guard let muted = systemOutputMuted else {
-                    step.completion(false)
-                    continue
-                }
-                requestOutputAdjustment(muted: !muted, completion: step.completion)
+    /// Apply one key at a time. The driver's accepted level, rather than the
+    /// requested scalar, is needed before the next key can choose its target.
+    private func applyQueuedOutputSteps() {
+        guard !hasCurrentOutputAdjustment, !queuedOutputSteps.isEmpty else { return }
+        let step = queuedOutputSteps.removeFirst()
+        if let level = step.level, let volume = coreAudioOutputVolume {
+            let target = level(coreAudioOutputMuted == true ? 0 : volume)
+            guard target.isFinite else {
+                step.completion(.fallback)
+                applyQueuedOutputSteps()
+                return
             }
+            enqueueOutputAdjustment(volume: target, step: step, completion: step.completion)
+        } else if step.level == nil, let muted = coreAudioOutputMuted {
+            enqueueOutputAdjustment(muted: !muted, step: step, completion: step.completion)
+        } else {
+            step.completion(.fallback)
+            applyQueuedOutputSteps()
         }
-    }
-
-    /// The level the last key asked for, while the current output still
-    /// reads the level that key stepped from and `level` keeps going the same
-    /// way. A key back the other way steps from the reading, which the output
-    /// never left.
-    private func roundedBackStepLevel(_ reading: Double, continuing level: (Double) -> Double) -> Double? {
-        guard let step = lastOutputStep, step.device == outputControlListenerDevice,
-              step.lifetime == outputControlLock.withLock({ outputControlLifetime }),
-              abs(reading - step.from) < 0.0001,
-              (level(step.to) - step.to) * (step.to - step.from) > 0 else { return nil }
-        return step.to
-    }
-
-    private func rememberOutputStep(from: Double, to: Double) {
-        guard let device = outputControlListenerDevice else { return }
-        lastOutputStep = (device, outputControlLock.withLock { outputControlLifetime }, from, to)
     }
 
     private func isCurrentOutputAdjustment(_ adjustment: OutputAdjustment) -> Bool {
@@ -708,61 +817,370 @@ final class AppVolumeMixer: ObservableObject {
 
     private func applyOutputControls(volume: Double?, muted: Bool?) {
         guard !hasCurrentOutputAdjustment else { return }
-        // Read at any other level than the one the last key stepped from, that
-        // step landed or the output has moved since, so nothing carries over.
-        if let step = lastOutputStep, volume.map({ abs($0 - step.from) >= 0.0001 }) ?? true {
-            lastOutputStep = nil
+        if coreAudioOutputVolume != volume { coreAudioOutputVolume = volume }
+        if coreAudioOutputMuted != muted { coreAudioOutputMuted = muted }
+    }
+
+    private func isCurrentOutputKey(_ adjustment: OutputAdjustment) -> Bool {
+        outputControlLock.withLock {
+            outputControlLifetime == adjustment.lifetime && outputKeyGeneration == adjustment.keyGeneration
         }
-        if systemOutputVolume != volume { systemOutputVolume = volume }
-        if systemOutputMuted != muted { systemOutputMuted = muted }
     }
 
     private func drainOutputAdjustment() {
         guard outputWriteInFlight == nil, let adjustment = pendingOutputAdjustment else { return }
         pendingOutputAdjustment = nil
         guard isCurrentOutputAdjustment(adjustment), outputControlListenerDevice == adjustment.device else {
-            adjustment.completion(true)
+            adjustment.completion(.superseded)
             return
         }
         outputWriteInFlight = adjustment
         halQueue.async { [weak self] in
             guard let self else { return }
+            if adjustment.step != nil {
+                self.beginOutputKeyAdjustment(adjustment)
+                return
+            }
             let device = adjustment.device
+            guard self.isCurrentOutputAdjustment(adjustment), Self.defaultOutputDeviceID() == device else {
+                self.finishOutputAdjustment(adjustment, result: .superseded)
+                return
+            }
+            var confirmation = adjustment
+            // A coarse output may round a slider too. This is only an ACK
+            // target; the slider still writes exactly the level requested.
+            if let volume = adjustment.volume, Self.requiresQuantizedOutputKeys(for: device),
+               let current = Self.outputVolume(for: device).map(Double.init),
+               Self.hasSettableScalarOutput(for: device, matching: current),
+               let converted = Self.quantizedOutputVolume(volume, for: device),
+               converted.isFinite, (0...1).contains(converted) {
+                confirmation.volume = converted
+            }
             var success = self.isCurrentOutputAdjustment(adjustment) && Self.defaultOutputDeviceID() == device
             if success, let volume = adjustment.volume { success = Self.setOutputVolume(Float(volume), for: device) }
-            if success, let muted = adjustment.muted, self.isCurrentOutputAdjustment(adjustment) {
+            let volumeWritten = success && adjustment.volume != nil
+            if success, let muted = adjustment.muted, self.isCurrentOutputAdjustment(adjustment),
+               Self.defaultOutputDeviceID() == device {
                 success = Self.setOutputMuted(muted, for: device)
             }
-            DispatchQueue.main.async {
-                self.outputWriteInFlight = nil
-                let current = self.isCurrentOutputAdjustment(adjustment)
-                adjustment.completion(!current || success)
-                if self.pendingOutputAdjustment != nil {
-                    self.drainOutputAdjustment()
-                } else if current {
-                    self.scheduleOutputControlRefresh(for: device)
-                } else {
-                    self.scheduleListenerRefresh()
+            if success || volumeWritten { self.confirmDirectOutputAdjustment(confirmation) }
+            else { self.finishOutputAdjustment(adjustment, result: .fallback) }
+        }
+    }
+
+    private static func outputAdjustmentIsConfirmed(_ adjustment: OutputAdjustment,
+                                                    volume: Double?, muted: Bool?) -> Bool {
+        if let expected = adjustment.volume,
+           volume.map({ $0.isFinite && abs($0 - expected) < 0.005 }) != true { return false }
+        if let expected = adjustment.muted, muted != expected { return false }
+        return true
+    }
+
+    /// Keep keys behind a slider until all requested properties are observed.
+    /// Unlike a mute key, even a silent slider must wait for its volume ACK.
+    private func confirmDirectOutputAdjustment(_ adjustment: OutputAdjustment, remainingReads: Int = 3) {
+        guard isCurrentOutputAdjustment(adjustment), Self.defaultOutputDeviceID() == adjustment.device else {
+            finishOutputAdjustment(adjustment, result: .superseded)
+            return
+        }
+        let volume = Self.outputVolume(for: adjustment.device).map(Double.init)
+        let muted = Self.outputMuted(for: adjustment.device)
+        if Self.outputAdjustmentIsConfirmed(adjustment, volume: volume, muted: muted) {
+            finishOutputAdjustment(adjustment, result: .applied)
+        } else if remainingReads > 0 {
+            halQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                self?.confirmDirectOutputAdjustment(adjustment, remainingReads: remainingReads - 1)
+            }
+        } else {
+            finishOutputAdjustment(adjustment, result: .unconfirmed)
+        }
+    }
+
+    private func finishOutputAdjustment(_ adjustment: OutputAdjustment, result: OutputKeyResult,
+                                        volume: Double? = nil, muted: Bool? = nil) {
+        // This method runs on the HAL queue. A listener may not have reached
+        // main yet when the default changes during a read or a failed write.
+        let result = Self.defaultOutputDeviceID() == adjustment.device ? result : .superseded
+        if result == .unconfirmed || (adjustment.step != nil && result == .fallback) {
+            // Unconfirmed writes must not leave future keys on an ineffective
+            // path. Later presses go native; never replay a key whose write
+            // was accepted and may still arrive late.
+            outputControlLock.withLock {
+                if outputControlLifetime == adjustment.lifetime,
+                   adjustment.step == nil || outputKeyGeneration == adjustment.keyGeneration {
+                    nativeOutputKeyLifetime = adjustment.lifetime
                 }
+            }
+        }
+        DispatchQueue.main.async {
+            self.outputWriteInFlight = nil
+            let current = adjustment.step == nil ? self.isCurrentOutputAdjustment(adjustment)
+                : self.isCurrentOutputKey(adjustment)
+            let result = current ? result : .superseded
+            if adjustment.step == nil, result == .unconfirmed, self.pendingOutputAdjustment == nil {
+                // These keys arrived while the slider was awaiting an ACK.
+                // Consume them before its callback can enqueue a new press.
+                // New presses use the native path, without an indefinite
+                // barrier that depends on matching an old slider target.
+                self.settleQueuedOutputSteps(result: .unconfirmed)
+            }
+            if result == .applied, adjustment.step != nil, self.pendingOutputAdjustment == nil {
+                self.applyOutputControls(volume: volume, muted: muted)
+            }
+            adjustment.completion(result)
+            if self.pendingOutputAdjustment != nil {
+                self.drainOutputAdjustment()
+            } else if current, result != .superseded {
+                self.readOutputForQueuedKeys()
+                self.scheduleOutputControlRefresh(for: adjustment.device)
+            } else {
+                // The default changed before its listener arrived. These
+                // queued keys still belong to the same, superseded output.
+                if current { self.settleQueuedOutputSteps(result: .superseded) }
+                self.scheduleListenerRefresh()
             }
         }
     }
 
-    @discardableResult
-    func setCurrentOutputVolume(_ volume: Double) -> Bool {
-        let clamped = min(max(volume, 0), 1)
-        guard Self.setSystemOutputVolume(clamped) else {
-            scheduleListenerRefresh()
-            return false
+    /// Choose the device's next representable level before writing anything.
+    /// A successful HAL write may finish asynchronously, so an unchanged
+    /// immediate readback must never trigger a second, louder request.
+    private func beginOutputKeyAdjustment(_ adjustment: OutputAdjustment) {
+        let device = adjustment.device
+        guard isCurrentOutputKey(adjustment), Self.defaultOutputDeviceID() == device else {
+            finishOutputAdjustment(adjustment, result: .superseded)
+            return
         }
-        // A direct change starts the next key from its own level.
-        lastOutputStep = nil
-        if systemOutputVolume != clamped { systemOutputVolume = clamped }
-        // The write above moved the mute switch with the level; the published
-        // state follows it on an output that has the switch.
-        let mutes = MixerRoutingSupport.mutesOutput(atVolume: clamped)
-        if systemOutputMuted != nil, systemOutputMuted != mutes { systemOutputMuted = mutes }
-        return true
+        if outputControlLock.withLock({ nativeOutputKeyLifetime == adjustment.lifetime }) {
+            finishOutputAdjustment(adjustment, result: .fallback)
+            return
+        }
+        let muted = Self.outputMuted(for: device)
+        let volume = Self.outputVolume(for: device).map(Double.init)
+        guard let step = adjustment.step else { return }
+        if let level = step.level {
+            guard let volume, volume.isFinite else {
+                finishOutputAdjustment(adjustment, result: .fallback)
+                return
+            }
+            // Down while muted must not turn the stored level into sound.
+            if muted == true, level(0) == 0 {
+                finishOutputAdjustment(adjustment, result: .applied, volume: volume, muted: muted)
+                return
+            }
+            guard let target = Self.outputKeyVolumeTarget(for: device, from: volume, muted: muted, level: level) else {
+                finishOutputAdjustment(adjustment, result: .fallback)
+                return
+            }
+            guard isCurrentOutputKey(adjustment), Self.defaultOutputDeviceID() == device else {
+                finishOutputAdjustment(adjustment, result: .superseded)
+                return
+            }
+            let changesVolume = abs(target.volume - volume) >= 0.0001
+            if changesVolume {
+                let success = target.usesScalar ? Self.setOutputScalarVolume(target.volume, for: device)
+                    : Self.setOutputVolume(Float(target.volume), for: device, permitsFallback: false)
+                guard success else {
+                    finishOutputAdjustment(adjustment, result: .fallback)
+                    return
+                }
+            }
+            confirmOutputKeyAdjustment(OutputKeyWrite(adjustment: adjustment, expectedVolume: target.volume,
+                                                       volumeTolerance: target.usesScalar ? 0.0001 : 0.005,
+                                                       muted: target.muted, volumeWritten: changesVolume))
+        } else if let muted {
+            confirmOutputKeyAdjustment(OutputKeyWrite(adjustment: adjustment, expectedVolume: nil,
+                                                       muted: !muted, volumeWritten: false))
+        } else {
+            finishOutputAdjustment(adjustment, result: .fallback)
+        }
+    }
+
+    /// Hold this key's place in the queue while the HAL applies its write.
+    /// Retries only read. A timeout after an accepted write consumes the key
+    /// without replay or confirmation, since that write can still arrive late.
+    private func confirmOutputKeyAdjustment(_ pending: OutputKeyWrite, remainingReads: Int = 3) {
+        var write = pending
+        let adjustment = write.adjustment
+        let device = adjustment.device
+        guard isCurrentOutputKey(adjustment), Self.defaultOutputDeviceID() == device else {
+            finishOutputAdjustment(adjustment, result: .superseded)
+            return
+        }
+        let actual = Self.outputVolume(for: device).map(Double.init)
+        // A regular output may report whole percentages. Accept that
+        // rounding, but never unmute an unchanged high scalar or a level the
+        // UI still considers silence. An explicit mute needs no scalar ACK.
+        if let expected = write.expectedVolume, write.muted != true,
+           actual.map({ $0.isFinite && abs($0 - expected) < write.volumeTolerance
+               && (write.muted != false || !MixerRoutingSupport.mutesOutput(atVolume: $0)) }) != true {
+            scheduleOutputKeyConfirmation(write, remainingReads: remainingReads)
+            return
+        }
+        var actualMuted = Self.outputMuted(for: device)
+        if let muted = write.muted, actualMuted != muted {
+            if !write.muteWritten {
+                // In particular, never unmute a stale, higher stored volume
+                // before the requested low volume has been read back.
+                guard isCurrentOutputKey(adjustment), Self.defaultOutputDeviceID() == device else {
+                    finishOutputAdjustment(adjustment, result: .superseded)
+                    return
+                }
+                guard Self.setOutputMuted(muted, for: device) else {
+                    finishOutputAdjustment(adjustment, result: write.volumeWritten ? .unconfirmed : .fallback)
+                    return
+                }
+                write.muteWritten = true
+                actualMuted = Self.outputMuted(for: device)
+            }
+            guard actualMuted == muted else {
+                scheduleOutputKeyConfirmation(write, remainingReads: remainingReads)
+                return
+            }
+        }
+        guard isCurrentOutputKey(adjustment), Self.defaultOutputDeviceID() == device else {
+            finishOutputAdjustment(adjustment, result: .superseded)
+            return
+        }
+        finishOutputAdjustment(adjustment, result: .applied, volume: actual, muted: actualMuted)
+    }
+
+    private func scheduleOutputKeyConfirmation(_ write: OutputKeyWrite, remainingReads: Int) {
+        guard remainingReads > 0 else {
+            finishOutputAdjustment(write.adjustment, result: .unconfirmed)
+            return
+        }
+        halQueue.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.confirmOutputKeyAdjustment(write, remainingReads: remainingReads - 1)
+        }
+    }
+
+    /// Some USB drivers expose plateaus through scalar/dB conversion. Use
+    /// those only as a target hint, with mandatory readback after the write.
+    /// Continuous or missing USB conversions go native before any write;
+    /// regular outputs keep their ordinary scalar request and balance.
+    private static func outputKeyVolumeTarget(for device: AudioObjectID, from volume: Double,
+                                              muted: Bool?, level: (Double) -> Double)
+        -> (volume: Double, muted: Bool?, usesScalar: Bool)? {
+        guard volume.isFinite, (0...1).contains(volume) else { return nil }
+        let from = muted == true ? 0 : volume
+        let requested = level(from)
+        guard requested.isFinite else { return nil }
+        let first = min(1, max(0, requested))
+        if first == from {
+            return (volume, muted == nil ? nil : MixerRoutingSupport.mutesOutput(atVolume: first), false)
+        }
+        guard requiresQuantizedOutputKeys(for: device) else {
+            return (first, muted == nil ? nil : MixerRoutingSupport.mutesOutput(atVolume: first), false)
+        }
+        guard hasSettableScalarOutput(for: device, matching: volume) else { return nil }
+        let direction = first > from ? 1.0 : -1.0
+        var targets = [first]
+        // Production keys advance by 1/16 or 1/64. No HAL calls in this loop.
+        while targets.count < 64, let last = targets.last, last > 0, last < 1 {
+            let next = level(last)
+            guard next.isFinite else { return nil }
+            let clamped = min(1, max(0, next))
+            guard (clamped - last) * direction > 0 else { return nil }
+            targets.append(clamped)
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.05
+        var queries = 0
+        func converted(_ target: Double) -> Double? {
+            guard queries < 11, ProcessInfo.processInfo.systemUptime <= deadline else { return nil }
+            queries += 1
+            guard let value = quantizedOutputVolume(target, for: device), value.isFinite,
+                  (0...1).contains(value), ProcessInfo.processInfo.systemUptime <= deadline else { return nil }
+            return value
+        }
+        guard let baseline = converted(volume), abs(baseline - volume) < 0.0001 else { return nil }
+        // Equivalence alone does not promise a hardware step. Require an
+        // observed plateau, not just a successful continuous round trip.
+        let probe = volume >= 1.0 / 1024 ? volume - 1.0 / 1024 : volume + 1.0 / 1024
+        guard let nearby = converted(probe), abs(nearby - baseline) < 0.0001,
+              let initial = converted(first), (initial - from) * direction >= -0.0001 else { return nil }
+        func advances(_ value: Double, at index: Int) -> Bool {
+            if muted != nil, MixerRoutingSupport.mutesOutput(atVolume: targets[index]) { return true }
+            return (value - from) * direction >= 0.0001
+                && (direction < 0 || !MixerRoutingSupport.mutesOutput(atVolume: value))
+        }
+        var chosen = initial
+        var index = 0
+        if !advances(initial, at: 0) {
+            var low = 0
+            var high = targets.count - 1
+            guard high > low, let end = converted(targets[high]), advances(end, at: high),
+                  (end - initial) * direction >= 0 else { return nil }
+            var lowValue = initial
+            var highValue = end
+            while high - low > 1 {
+                let middle = (low + high) / 2
+                guard let value = converted(targets[middle]),
+                      (value - lowValue) * direction >= -0.0001,
+                      (highValue - value) * direction >= -0.0001 else { return nil }
+                if advances(value, at: middle) { high = middle; highValue = value }
+                else { low = middle; lowValue = value }
+            }
+            index = high
+            chosen = highValue
+        }
+        guard let canonical = converted(chosen), abs(canonical - chosen) < 0.0001 else { return nil }
+        let mutes = MixerRoutingSupport.mutesOutput(atVolume: targets[index])
+            || MixerRoutingSupport.mutesOutput(atVolume: chosen)
+        return (chosen, muted == nil ? nil : mutes, true)
+    }
+
+    private static func requiresQuantizedOutputKeys(for device: AudioObjectID, ifTransportUnknown: Bool = true) -> Bool {
+        var transport: UInt32 = 0
+        guard read(device, kAudioDevicePropertyTransportType, &transport) else { return ifTransportUnknown }
+        return transport == kAudioDeviceTransportTypeUSB
+    }
+
+    private static func volumeStepsNeedNativeKeys(for device: AudioObjectID?) -> Bool {
+        guard let device else { return false }
+        return requiresQuantizedOutputKeys(for: device, ifTransportUnknown: false)
+            && !hasSettableMainOutputScalar(for: device)
+    }
+
+    private static func hasSettableMainOutputScalar(for device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                 mScope: kAudioObjectPropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var settable = DarwinBoolean(false)
+        return AudioObjectHasProperty(device, &address)
+            && AudioObjectIsPropertySettable(device, &address, &settable) == noErr && settable.boolValue
+    }
+
+    /// Virtual main volume can aggregate channels while preserving balance.
+    /// Its curve must not be inferred from one channel's conversion. Only a
+    /// matching, settable main scalar is eligible for the single-write path.
+    private static func hasSettableScalarOutput(for device: AudioObjectID, matching volume: Double) -> Bool {
+        var actual: Float32 = 0
+        return hasSettableMainOutputScalar(for: device)
+            && read(device, kAudioDevicePropertyVolumeScalar, &actual, scope: kAudioObjectPropertyScopeOutput)
+            && actual.isFinite && abs(Double(actual) - volume) < 0.0001
+    }
+
+    private static func quantizedOutputVolume(_ volume: Double, for device: AudioObjectID) -> Double? {
+        var value = Float32(volume)
+        for selector in [kAudioDevicePropertyVolumeScalarToDecibels, kAudioDevicePropertyVolumeDecibelsToScalar] {
+            var address = AudioObjectPropertyAddress(mSelector: selector,
+                                                     mScope: kAudioObjectPropertyScopeOutput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            var size = UInt32(MemoryLayout<Float32>.size)
+            guard AudioObjectHasProperty(device, &address),
+                  AudioObjectGetPropertyData(device, &address, 0, nil, &size, &value) == noErr,
+                  size == UInt32(MemoryLayout<Float32>.size), value.isFinite else { return nil }
+        }
+        return Double(value)
+    }
+
+    private static func setOutputScalarVolume(_ volume: Double, for device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                 mScope: kAudioObjectPropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value = Float32(volume)
+        return AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
     }
 
     /// A value the UI would round to 100% counts as unity. Without an output
@@ -1250,6 +1668,7 @@ final class AppVolumeMixer: ObservableObject {
         let defaultDeviceID: AudioObjectID?
         let systemOutputVolume: Double?
         let systemOutputMuted: Bool?
+        let volumeStepsNeedNativeKeys: Bool
         /// Nil where process taps do not exist (before macOS 14.4): the app
         /// list stays empty and no process object is looked at.
         let apps: [MixerApp]?
@@ -1363,8 +1782,8 @@ final class AppVolumeMixer: ObservableObject {
         if snapshot.outputDevices != outputDevices {
             outputDevices = snapshot.outputDevices
         }
-        subscribeToOutputControls(of: snapshot.defaultDeviceID)
-        applyOutputControls(volume: snapshot.systemOutputVolume, muted: snapshot.systemOutputMuted)
+        applyOutputControlSnapshot(device: snapshot.defaultDeviceID, nativeVolumeSteps: snapshot.volumeStepsNeedNativeKeys,
+                                   volume: snapshot.systemOutputVolume, muted: snapshot.systemOutputMuted)
 
         guard let readApps = snapshot.apps else {
             if !apps.isEmpty {
@@ -1389,6 +1808,20 @@ final class AppVolumeMixer: ObservableObject {
         }
         reconcileEngines(with: next)
         clearPermissionIfNoActiveAdjustments()
+    }
+
+    private func applyOutputControlSnapshot(device: AudioObjectID?, nativeVolumeSteps: Bool,
+                                            volume: Double?, muted: Bool?) {
+        if coreAudioOutputVolume != volume || coreAudioOutputMuted != muted {
+            cancelUnobservedNativeKeyRead()
+        }
+        if outputControlDeviceID != device {
+            removeOutputControlListeners()
+            outputControlDeviceID = device
+        }
+        subscribeToOutputControls(of: device)
+        volumeStepsNeedNativeKeys = nativeVolumeSteps
+        applyOutputControls(volume: volume, muted: muted)
     }
 
     /// Runs on `halQueue`. Every CoreAudio read of a refresh happens here and
@@ -1416,6 +1849,7 @@ final class AppVolumeMixer: ObservableObject {
                 : nil
         }
         let systemOutputMuted = defaultDevice.flatMap { outputMuted(for: $0.audioObjectID) }
+        let nativeVolumeSteps = request.includeApps && volumeStepsNeedNativeKeys(for: defaultDevice?.audioObjectID)
 
         guard request.includeApps, isSupported else {
             return RefreshSnapshot(defaultUID: defaultUID,
@@ -1424,12 +1858,12 @@ final class AppVolumeMixer: ObservableObject {
                                    defaultDeviceID: defaultDevice?.audioObjectID,
                                    systemOutputVolume: systemOutputVolume,
                                    systemOutputMuted: systemOutputMuted,
+                                   volumeStepsNeedNativeKeys: nativeVolumeSteps,
                                    apps: nil,
                                    processObjects: [],
                                    lowered: lowered)
         }
 
-        let ownPid = request.ownPid
         let saved = request.savedVolumes
         let savedOutputs = request.savedOutputs
         let showFinder = request.showFinder
@@ -1440,20 +1874,72 @@ final class AppVolumeMixer: ObservableObject {
                                                subDeviceUIDs: subDeviceUIDs(of:),
                                                deviceForUID: deviceID(forUID:))
         } ?? [] : Set<AudioObjectID>()
+        let processObjects = audioProcessObjects()
+        var next = processRows(for: processObjects, request: request,
+                               availableUIDs: availableUIDs, defaultUID: defaultUID)
+        if MixerRoutingSupport.needsPersistentFinderRow(
+            showFinder: showFinder,
+            hasFinderRow: next.contains { $0.id == MixerRoutingSupport.finderBundleIdentifier }
+        ), let finder = NSRunningApplication.runningApplications(
+            withBundleIdentifier: MixerRoutingSupport.finderBundleIdentifier
+        ).first {
+            let id = MixerRoutingSupport.finderBundleIdentifier
+            next.append(MixerApp(id: id,
+                                 persistenceID: id,
+                                 ownerPid: finder.processIdentifier,
+                                 name: finder.localizedName ?? "Finder",
+                                 audioObjects: [],
+                                 isPlaying: false,
+                                 selectedOutputDeviceUID: savedOutputs[id],
+                                 effectiveOutputDeviceUID: MixerRoutingSupport.effectiveDeviceUID(
+                                    selectedUID: savedOutputs[id],
+                                    availableUIDs: availableUIDs,
+                                    defaultUID: defaultUID),
+                                 outputDeviceUnavailable: MixerRoutingSupport.selectedDeviceUnavailable(
+                                    selectedUID: savedOutputs[id],
+                                    availableUIDs: availableUIDs),
+                                 volume: saved[id] ?? 1))
+        }
+        next.sort {
+            MixerRoutingSupport.displayOrderedBefore(name: $0.name, id: $0.id,
+                                                     otherName: $1.name, otherID: $1.id)
+        }
+        next = coalescingAppsWithDuplicateIDs(next)
+        next = applyingUniversalOutputRoute(to: next,
+                                            requestedUID: request.universalOutputDeviceUID,
+                                            defaultUID: defaultUID,
+                                            defaultDevices: defaultDevices,
+                                            previouslyRoutedObjects: request.previouslyRoutedObjects)
+
+        return RefreshSnapshot(defaultUID: defaultUID,
+                               systemSoundUID: systemSoundUID,
+                               outputDevices: nextOutputDevices,
+                               defaultDeviceID: defaultDevice?.audioObjectID,
+                               systemOutputVolume: systemOutputVolume,
+                               systemOutputMuted: systemOutputMuted,
+                               volumeStepsNeedNativeKeys: nativeVolumeSteps,
+                               apps: next,
+                               processObjects: processObjects,
+                               lowered: lowered)
+    }
+
+    private static func processRows(for processObjects: [AudioObjectID], request: RefreshRequest,
+                                    availableUIDs: Set<String>, defaultUID: String?) -> [MixerApp] {
         var groups: [pid_t: [AudioObjectID]] = [:]
         var playing: Set<pid_t> = []
         var bypassed: Set<pid_t> = []
         var bundleHints: [pid_t: String] = [:]
-        let processObjects = audioProcessObjects()
         for object in processObjects {
             var pid: pid_t = -1
-            guard Self.read(object, kAudioProcessPropertyPID, &pid), pid > 0, pid != ownPid else { continue }
+            guard Self.read(object, kAudioProcessPropertyPID, &pid), pid > 0, pid != request.ownPid else { continue }
 
             // Show every regular app that holds an audio connection, not only
             // the ones making sound this instant, so apps are adjustable before
             // they play and stay put between sounds.
-            guard let app = ResponsibleProcess.regularAppOwner(of: pid) else { continue }
-            let owner = app.processIdentifier
+            // Keyed by the owner's real pid: the app's own processIdentifier
+            // is -1 for some apps and would merge them (issue #3929).
+            guard let owner = ResponsibleProcess.regularAppOwnerPid(of: pid),
+                  let app = NSRunningApplication(processIdentifier: owner) else { continue }
             let name = ResponsibleProcess.displayName(pid: owner, fallback: app.localizedName ?? "pid \(owner)")
             // Bypassed apps still get a row — hiding them read
             // as a bug (issue #177) — but they are never tapped: volume
@@ -1496,7 +1982,7 @@ final class AppVolumeMixer: ObservableObject {
                                                      hiddenIDs: request.hiddenRowIDs) { continue }
             let isBypassed = bypassed.contains(owner)
             let route = isBypassed ? nil : storedRoute(for: identity,
-                                                       saved: savedOutputs,
+                                                       saved: request.savedOutputs,
                                                        session: request.sessionRoutes)
             next.append(MixerApp(id: identity.rowID,
                                  persistenceID: identity.persistenceID,
@@ -1516,52 +2002,10 @@ final class AppVolumeMixer: ObservableObject {
                                     selectedUID: route,
                                     availableUIDs: availableUIDs),
                                  volume: isBypassed ? 1 : (storedVolume(for: identity,
-                                                                       saved: saved,
+                                                                       saved: request.savedVolumes,
                                                                        session: request.sessionVolumes) ?? 1)))
         }
-        if MixerRoutingSupport.needsPersistentFinderRow(
-            showFinder: showFinder,
-            hasFinderRow: next.contains { $0.id == MixerRoutingSupport.finderBundleIdentifier }
-        ), let finder = NSRunningApplication.runningApplications(
-            withBundleIdentifier: MixerRoutingSupport.finderBundleIdentifier
-        ).first {
-            let id = MixerRoutingSupport.finderBundleIdentifier
-            next.append(MixerApp(id: id,
-                                 persistenceID: id,
-                                 ownerPid: finder.processIdentifier,
-                                 name: finder.localizedName ?? "Finder",
-                                 audioObjects: [],
-                                 isPlaying: false,
-                                 selectedOutputDeviceUID: savedOutputs[id],
-                                 effectiveOutputDeviceUID: MixerRoutingSupport.effectiveDeviceUID(
-                                    selectedUID: savedOutputs[id],
-                                    availableUIDs: availableUIDs,
-                                    defaultUID: defaultUID),
-                                 outputDeviceUnavailable: MixerRoutingSupport.selectedDeviceUnavailable(
-                                    selectedUID: savedOutputs[id],
-                                    availableUIDs: availableUIDs),
-                                 volume: saved[id] ?? 1))
-        }
-        next.sort {
-            MixerRoutingSupport.displayOrderedBefore(name: $0.name, id: $0.id,
-                                                     otherName: $1.name, otherID: $1.id)
-        }
-        next = coalescingAppsWithDuplicateIDs(next)
-        next = applyingUniversalOutputRoute(to: next,
-                                            requestedUID: request.universalOutputDeviceUID,
-                                            defaultUID: defaultUID,
-                                            defaultDevices: defaultDevices,
-                                            previouslyRoutedObjects: request.previouslyRoutedObjects)
-
-        return RefreshSnapshot(defaultUID: defaultUID,
-                               systemSoundUID: systemSoundUID,
-                               outputDevices: nextOutputDevices,
-                               defaultDeviceID: defaultDevice?.audioObjectID,
-                               systemOutputVolume: systemOutputVolume,
-                               systemOutputMuted: systemOutputMuted,
-                               apps: next,
-                               processObjects: processObjects,
-                               lowered: lowered)
+        return next
     }
 
     /// Runs in the HAL snapshot after rows with the same identity have been
@@ -2154,7 +2598,7 @@ final class AppVolumeMixer: ObservableObject {
         return nil
     }
 
-    private static func hasSettableOutputVolume(for deviceID: AudioObjectID) -> Bool {
+    static func hasSettableOutputVolume(for deviceID: AudioObjectID) -> Bool {
         for selector in outputVolumeSelectors {
             var address = AudioObjectPropertyAddress(mSelector: selector,
                                                      mScope: kAudioObjectPropertyScopeOutput,
@@ -2199,10 +2643,7 @@ final class AppVolumeMixer: ObservableObject {
                 deviceID,
                 selector: kAudioDevicePropertyDeviceCanBeDefaultSystemDevice)
 
-            var uidRef: CFString = "" as CFString
-            guard read(deviceID, kAudioDevicePropertyDeviceUID, &uidRef) else { continue }
-            let uid = uidRef as String
-            guard !uid.isEmpty else { continue }
+            guard let uid = outputDeviceUID(for: deviceID), !uid.isEmpty else { continue }
 
             var nameRef: CFString = "" as CFString
             let name = read(deviceID, kAudioObjectPropertyName, &nameRef)
@@ -2226,6 +2667,7 @@ final class AppVolumeMixer: ObservableObject {
                                                 uid: uid,
                                                 dataSourceName: dataSourceName,
                                                 terminalTypes: terminalTypes),
+                                             isAirPlay: transportType == kAudioDeviceTransportTypeAirPlay,
                                              canBeDefaultOutput: canBeDefaultOutput,
                                              canBeDefaultSystemOutput: canBeDefaultSystemOutput,
                                              priorityTier: MixerRoutingSupport.PriorityTier(
@@ -2249,6 +2691,7 @@ final class AppVolumeMixer: ObservableObject {
                                              name: airPlayName,
                                              isDefault: false,
                                              isHeadphones: false,
+                                             isAirPlay: true,
                                              canBeDefaultOutput: false,
                                              canBeDefaultSystemOutput: false,
                                              priorityTier: .hardware,
@@ -2339,9 +2782,18 @@ final class AppVolumeMixer: ObservableObject {
         guard read(AudioObjectID(kAudioObjectSystemObject),
                    selector, &defaultDevice),
               defaultDevice != 0 else { return nil }
+        return outputDeviceUID(for: defaultDevice)
+    }
+
+    static func outputDeviceUID(for device: AudioObjectID) -> String? {
         var uidRef: CFString = "" as CFString
-        guard read(defaultDevice, kAudioDevicePropertyDeviceUID, &uidRef) else { return nil }
+        guard read(device, kAudioDevicePropertyDeviceUID, &uidRef) else { return nil }
         return uidRef as String
+    }
+
+    static func isOutputDeviceAlive(_ device: AudioObjectID) -> Bool {
+        var alive: UInt32 = 0
+        return read(device, kAudioDevicePropertyDeviceIsAlive, &alive) && alive == 1
     }
 
     private static func setDefaultDevice(_ deviceID: AudioObjectID,
@@ -2358,7 +2810,8 @@ final class AppVolumeMixer: ObservableObject {
                                           &nextDeviceID)
     }
 
-    private static func setOutputVolume(_ volume: Float32, for deviceID: AudioObjectID) -> Bool {
+    private static func setOutputVolume(_ volume: Float32, for deviceID: AudioObjectID,
+                                        permitsFallback: Bool = true) -> Bool {
         let clamped = min(max(volume, 0), 1)
         for selector in outputVolumeSelectors {
             var address = AudioObjectPropertyAddress(mSelector: selector,
@@ -2377,9 +2830,8 @@ final class AppVolumeMixer: ObservableObject {
                                                     nil,
                                                     UInt32(MemoryLayout<Float32>.size),
                                                     &nextVolume)
-            if status == noErr {
-                return true
-            }
+            if status == noErr { return true }
+            if !permitsFallback { return false }
         }
         return false
     }
@@ -2414,7 +2866,7 @@ final class AppVolumeMixer: ObservableObject {
         return setOutputMuted(muted, for: device)
     }
 
-    fileprivate static func defaultOutputDeviceID() -> AudioObjectID? {
+    static func defaultOutputDeviceID() -> AudioObjectID? {
         var device = AudioObjectID(0)
         guard read(AudioObjectID(kAudioObjectSystemObject),
                    kAudioHardwarePropertyDefaultOutputDevice, &device),
@@ -2942,7 +3394,7 @@ private final class MixerTapConfiguration {
         let enqueue = lock.withLock {
             guard !stopped, !requiresRebuild else { return false }
             if suspend { rendering.value = 0 }
-            immediatePending = immediatePending || immediately
+            immediatePending = immediatePending || immediately || suspend
             guard !pending else { return false }
             pending = true
             return true
@@ -2964,9 +3416,9 @@ private final class MixerTapConfiguration {
                 if !unchanged {
                     rendering.value = 0
                     invalidated.value = 1
-                } else if !stopped, !pending, !requiresRebuild {
-                    // A notification arriving during a read owns another
-                    // pass and must not be cleared by this older result.
+                } else if !stopped, !immediatePending, !requiresRebuild {
+                    // A new format notification needs its own validation.
+                    // A periodic poll may skip its read and cannot resume audio for us.
                     rendering.value = 1
                 }
                 return notify
@@ -3096,7 +3548,6 @@ private final class TapGainEngine: GainEngine {
 
         guard let capture = Self.createTap(objects: objects, outputDeviceUID: outputDeviceUID) else { return nil }
         tapID = capture.id
-        let description = capture.description
         // Started before the aggregate, so its first read runs while the
         // aggregate is built. Every failure from here on calls stop().
         let compensation = compensationBox
@@ -3111,7 +3562,7 @@ private final class TapGainEngine: GainEngine {
             kAudioAggregateDeviceMainSubDeviceKey: outputDeviceUID,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputDeviceUID]],
             kAudioAggregateDeviceTapListKey: [[
-                kAudioSubTapUIDKey: description.uuid.uuidString,
+                kAudioSubTapUIDKey: capture.uid,
                 kAudioSubTapDriftCompensationKey: true,
             ]],
             kAudioAggregateDeviceTapAutoStartKey: true,
@@ -3145,6 +3596,7 @@ private final class TapGainEngine: GainEngine {
         }
         self.configuration = configuration
         let ramp = TapLevelRamp()
+        let appliedGain = MixerRender.AppliedGain()
         // A boost pushes loud samples past full scale, and clamping the
         // overshoot flattens every peak into audible crackle (issue #326).
         // The limiter turns the whole signal down for just the moment a peak
@@ -3163,6 +3615,7 @@ private final class TapGainEngine: GainEngine {
             guard configuration.canRender else {
                 MixerRender.silence(outputBuffers)
                 limiterBox.reset()
+                appliedGain.reset()
                 return
             }
             // The output clock keeps moving through a short or missing tap
@@ -3174,6 +3627,7 @@ private final class TapGainEngine: GainEngine {
                 // No samples to put in the buffer is not a reason to leave it:
                 // whatever the HAL left there plays otherwise (issue #326).
                 MixerRender.silence(outputBuffers)
+                appliedGain.reset()
                 return
             }
             let gain = box.value * ramp.next(toward: compensation.value, hostTime: now.pointee.mHostTime)
@@ -3181,10 +3635,14 @@ private final class TapGainEngine: GainEngine {
             // here on leaves the output written.
             let frames = MixerRender.render(source: inputBuffers[tapIndex],
                                             into: outputBuffers,
-                                            gain: gain)
+                                            gain: gain,
+                                            rampingFrom: appliedGain)
             // Draining delayed audio alone must not hide a stalled capture
             // from the engine's recovery check.
-            guard frames > 0 else { return }
+            guard frames > 0 else {
+                appliedGain.reset()
+                return
+            }
             cycles.increment()
         }) == noErr else {
             ioProc = nil
@@ -3239,27 +3697,25 @@ private final class TapGainEngine: GainEngine {
 
     private struct Capture {
         let id: AudioObjectID
-        let description: CATapDescription
+        let uid: String
         let format: MixerTapFormat
         let source: MixerTapConfiguration.Source?
     }
 
     private static func createTap(objects: [AudioObjectID], outputDeviceUID: String) -> Capture? {
         let source = deviceStreamSource(objects: objects, outputDeviceUID: outputDeviceUID)
-        if let source,
-           let capture = createTap(CATapDescription(processes: objects, deviceUID: outputDeviceUID, stream: 0),
-                                   source: source) {
+        if let source, let capture = createTap(objects: objects, deviceUID: outputDeviceUID, source: source) {
             return capture
         }
-        return createTap(CATapDescription(stereoMixdownOfProcesses: objects), source: nil)
+        return createTap(objects: objects, deviceUID: nil, source: nil)
     }
 
-    private static func createTap(_ description: CATapDescription,
+    private static func createTap(objects: [AudioObjectID], deviceUID: String?,
                                   source: MixerTapConfiguration.Source?) -> Capture? {
-        description.muteBehavior = .mutedWhenTapped
-        description.isPrivate = true
         var tap = AudioObjectID(0)
-        guard AudioHardwareCreateProcessTap(description, &tap) == noErr, tap != 0 else { return nil }
+        guard let uuid = createPrivateAudioTap(deviceUID == nil ? .stereoMixdown : .deviceStream,
+                                               processes: objects as [NSNumber], deviceUID: deviceUID,
+                                               name: nil, muteBehavior: .mutedWhenTapped, id: &tap) else { return nil }
         var asbd = AudioStreamBasicDescription()
         guard AppVolumeMixer.read(tap, kAudioTapPropertyFormat, &asbd),
               let format = MixerTapFormat(asbd),
@@ -3267,7 +3723,7 @@ private final class TapGainEngine: GainEngine {
             AudioHardwareDestroyProcessTap(tap)
             return nil
         }
-        return Capture(id: tap, description: description, format: format, source: source)
+        return Capture(id: tap, uid: uuid.uuidString, format: format, source: source)
     }
 
     private static func deviceStreamSource(objects: [AudioObjectID], outputDeviceUID: String)
@@ -3392,10 +3848,8 @@ private final class AirPlayGainEngine: GainEngine {
         self.gainBox = AtomicFloatBox(gain)
         self.compensationBox = AtomicFloatBox(1)
 
-        let description = CATapDescription(stereoMixdownOfProcesses: objects)
-        description.muteBehavior = .mutedWhenTapped
-        description.isPrivate = true
-        guard AudioHardwareCreateProcessTap(description, &tapID) == noErr, tapID != 0 else {
+        guard let uuid = createPrivateAudioTap(.stereoMixdown, processes: objects as [NSNumber], deviceUID: nil,
+                                               name: nil, muteBehavior: .mutedWhenTapped, id: &tapID) else {
             return nil
         }
         // Started before the aggregate, so its first read runs while the
@@ -3412,7 +3866,7 @@ private final class AirPlayGainEngine: GainEngine {
             kAudioAggregateDeviceMainSubDeviceKey: clockDeviceUID,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: clockDeviceUID]],
             kAudioAggregateDeviceTapListKey: [[
-                kAudioSubTapUIDKey: description.uuid.uuidString,
+                kAudioSubTapUIDKey: uuid.uuidString,
                 kAudioSubTapDriftCompensationKey: true,
             ]],
             kAudioAggregateDeviceTapAutoStartKey: true,

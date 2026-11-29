@@ -8,7 +8,11 @@ struct MixerScreenSharingStrings {
 
     static func localized(_ language: AppLanguage) -> MixerScreenSharingStrings {
         switch language {
-        case .enUS, .ar: return .init(
+        case .ar: return .init(
+            allowVolumeControl: "السماح بالتحكم في مستوى الصوت",
+            protectedCaption: "التحكم في مستوى الصوت متوقف لمنع الصدى عند مشاركة الصوت.",
+            sharingWarning: "أوقف التحكم في مستوى الصوت قبل مشاركة الصوت لتجنب الصدى.")
+        case .enUS: return .init(
             allowVolumeControl: "Allow volume control",
             protectedCaption: "Volume control is off to prevent echo when sharing audio.",
             sharingWarning: "Turn off volume control before sharing audio to avoid echo.")

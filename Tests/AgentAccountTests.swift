@@ -7,6 +7,8 @@ import Foundation
 final class AgentAccountTestSecrets: ClaudeSecretStore {
     private(set) var items: [String: String] = [:]
     private(set) var writes = 0
+    /// The longest value `write` takes, as `security` has one.
+    var room = Int.max
     /// Runs after each read, as Claude Code can change the item meanwhile.
     var afterRead: (() -> Void)?
 
@@ -21,9 +23,12 @@ final class AgentAccountTestSecrets: ClaudeSecretStore {
     }
 
     func write(_ value: String, service: String, account: String) throws {
+        guard value.utf8.count <= room else { throw ClaudeKeychainError(message: "too long") }
         writes += 1
         self[service, account] = value
     }
+
+    func capacity(service: String, account: String) -> Int { room }
 
     func delete(service: String, account: String) throws {
         self[service, account] = nil
@@ -181,10 +186,16 @@ enum AgentAccountTests {
         suite.expect((try? keychain.read(service: "Some Service", account: "me")) == value,
                      "only the newline the tool adds is taken off what it prints")
 
-        let long = String(repeating: "x", count: 3_000)
-        let storedLong: Void? = try? keychain.write(long, service: "Some Service", account: "me")
-        suite.expect(storedLong != nil && how() == "arguments" && (try? keychain.read(service: "Some Service", account: "me")) == long,
-                     "a value too long for one line of stdin still gets stored")
+        let full = String(repeating: "x", count: keychain.capacity(service: "Some Service", account: "me"))
+        let storedFull: Void? = try? keychain.write(full, service: "Some Service", account: "me")
+        let fullLine = ClaudeKeychain.addCommand(service: "Some Service", account: "me",
+                                                 hex: Data(full.utf8).map { String(format: "%02x", $0) }.joined())
+        suite.expect(storedFull != nil && fullLine.utf8.count <= ClaudeKeychain.maximumLine
+                        && (try? keychain.read(service: "Some Service", account: "me")) == full,
+                     "a value as long as the capacity fits on one line of stdin")
+        suite.expect(fails { try keychain.write(full + "x", service: "Some Service", account: "me") } && how() != "arguments"
+                        && (try? keychain.read(service: "Some Service", account: "me")) == full,
+                     "a longer value is refused, never passed among the arguments, and the item keeps what it had")
 
         let deleted: Void? = try? keychain.delete(service: "Some Service", account: "me")
         let again: Void? = try? keychain.delete(service: "Some Service", account: "me")
@@ -377,10 +388,18 @@ enum AgentAccountTests {
         try? Data("not json".utf8).write(to: world.configURL)
         let writes = world.secrets.writes
         let unparseable = world.switcher.switch(to: "acct-a/org-a")
-        suite.expect(isNone { try world.adapter.readLive() } && unparseable == .failure(.copyUnavailable(".claude.json is not a JSON object"))
+        suite.expect(fails { try world.adapter.readLive() }
+                        && unparseable == .failure(.copyUnavailable("the live login's tokens or owner could not be read"))
                         && world.secrets.writes == writes,
-                     "a config file that cannot be read stops the swap before anything is written")
+                     "a config file that names nobody for the live tokens stops the swap before anything is written")
         world.signIn("b")
+
+        for garbled in ["not json", #"{"claudeAiOauth":{"token":"at-b"}}"#] {
+            world.live = garbled
+            suite.expect(fails { try world.adapter.readLive() } && world.switcher.switch(to: "acct-a/org-a") != .success(.switched)
+                            && world.live == garbled && world.secrets.writes == writes,
+                         "a live credential whose tokens cannot be read is not taken for signed out, and is left as it is")
+        }
 
         // Signed out: the item is left without tokens, as after `claude auth logout`.
         world.live = #"{"claudeAiOauth":{"accessToken":"","refreshToken":""},"mcpOAuth":{"kept":true}}"#
@@ -435,6 +454,12 @@ enum AgentAccountTests {
         var unsupported = false
         do { _ = try adapter.readLive() } catch AgentLoginError.unsupported { unsupported = true } catch {}
         suite.expect(unsupported, "an API key's login has no plan to swap and is told apart from signed out")
+        for broken in ["{not json", "", #"{"auth_mode":"chatgpt","tokens":{"id_token":"a.b"}}"#] {
+            try? Data(broken.utf8).write(to: CodexLogin.authURL(home: home))
+            var unreadable = false
+            do { _ = try adapter.readLive() } catch AgentLoginError.unreadable { unreadable = true } catch {}
+            suite.expect(unreadable, "an auth.json whose login cannot be read is told apart from signed out")
+        }
         suite.expect(CodexLogin.isCodex("/Users/someone/.nvm/versions/node/v24/lib/node_modules/@openai/codex/vendor/codex/codex")
                         && CodexLogin.isCodex("/opt/homebrew/bin/codex-aarch64-apple-darwin")
                         && !CodexLogin.isCodex("/usr/local/bin/node") && !CodexLogin.isCodex("/Applications/Codex.app/Contents/MacOS/Codex"),
@@ -480,5 +505,10 @@ enum AgentAccountTests {
         try? key.write(to: live)
         suite.expect(switcher.switch(to: "c0de-1") == .failure(.unsupported) && (try? Data(contentsOf: live)) == key,
                      "an API key's login is not replaced")
+        let odd = Data(#"{"auth_mode":"chatgpt","tokens":{"access_token":"at-3"}}"#.utf8)
+        try? odd.write(to: live)
+        suite.expect(switcher.switch(to: "c0de-1") == .failure(.copyUnavailable("auth.json holds no login that can be read"))
+                        && (try? Data(contentsOf: live)) == odd,
+                     "an auth.json whose login cannot be read is not replaced")
     }
 }

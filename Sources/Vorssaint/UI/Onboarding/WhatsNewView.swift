@@ -74,6 +74,7 @@ struct UpdatePreviewView: View {
         }
         .frame(width: 640, height: 600)
         .background(Color(nsColor: .windowBackgroundColor))
+
     }
 }
 
@@ -211,6 +212,7 @@ struct UpdateSupportIntroView: View {
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
         .background(Color(nsColor: .windowBackgroundColor))
+
     }
 }
 
