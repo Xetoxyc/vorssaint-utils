@@ -336,12 +336,17 @@ enum AgentAccountTests {
                         && (try? FileManager.default.contentsOfDirectory(atPath: world.home.path).sorted()) == [".claude", ".claude.json", "store"],
                      "the credentials file is never created, and no lock or temporary file is left behind")
 
-        try? Data("{}".utf8).write(to: credentialsFile)
+        // Beside the item, a file Claude Code does not read, holding what
+        // may be a login in a format not known here.
+        let unfamiliar = Data(#"{"vault":{"token":"at-c"}}"#.utf8)
+        try? unfamiliar.write(to: credentialsFile)
+        let earlier = Date().addingTimeInterval(-60)
+        try? FileManager.default.setAttributes([.modificationDate: earlier], ofItemAtPath: credentialsFile.path)
         let back = world.switcher.switch(to: "acct-b/org-b")
-        suite.expect(back == .success(.switched) && access(world.live) == "at-b2"
-                        && (try? String(contentsOf: credentialsFile, encoding: .utf8)) == world.live && mode(credentialsFile) == 0o600
-                        && (try? world.adapter.readLive())?.id == "acct-b/org-b",
-                     "a credentials file Claude Code keeps is rewritten with the swap, so running sessions load it")
+        let touched = (try? FileManager.default.attributesOfItem(atPath: credentialsFile.path))?[.modificationDate] as? Date
+        suite.expect(back == .success(.switched) && access(world.live) == "at-b2" && (try? world.adapter.readLive())?.id == "acct-b/org-b"
+                        && (try? Data(contentsOf: credentialsFile)) == unfamiliar && touched.map { $0 > earlier } == true,
+                     "a file beside the item keeps its bytes through a swap; only its date moves, so running sessions load the swap")
     }
 
     private static func claudeSwitchFailures(_ suite: TestSuite) {
@@ -394,24 +399,68 @@ enum AgentAccountTests {
                      "a config file that names nobody for the live tokens stops the swap before anything is written")
         world.signIn("b")
 
-        for garbled in ["not json", #"{"claudeAiOauth":{"token":"at-b"}}"#] {
+        // Garbled; keys not known here, with or without an ended login; a
+        // grant that signs in on its own beside an ended login; a login's
+        // own keys with no login beside them; a refresh token that could
+        // still sign in again; a login split across Keychain items.
+        let split = String(decoding: claudeCredential("b", extra: ["keychainOverflow": ["slot": "a", "key": "k"]]), as: UTF8.self)
+        for garbled in ["not json", #"{"claudeAiOauth":{"token":"at-b"}}"#, #"{"mcpOAuth":{},"vault":{"token":"at-b"}}"#,
+                        #"{"claudeAiOauth":{"accessToken":"","refreshToken":""},"vault":{"token":"at-b"}}"#,
+                        #"{"claudeAiOauth":{"accessToken":"","refreshToken":""},"cloudSessionsOauth":{"standalone":true,"refreshToken":"rt-c"}}"#,
+                        #"{"designOauth":{"accessToken":"d-b"}}"#,
+                        #"{"claudeAiOauth":{"accessToken":"","refreshToken":"rt-b"}}"#, split] {
             world.live = garbled
             suite.expect(fails { try world.adapter.readLive() } && world.switcher.switch(to: "acct-a/org-a") != .success(.switched)
                             && world.live == garbled && world.secrets.writes == writes,
                          "a live credential whose tokens cannot be read is not taken for signed out, and is left as it is")
         }
 
-        // Signed out: the item is left without tokens, as after `claude auth logout`.
-        world.live = #"{"claudeAiOauth":{"accessToken":"","refreshToken":""},"mcpOAuth":{"kept":true}}"#
-        suite.expect(world.switcher.switch(to: "acct-a/org-a") == .success(.switched) && access(world.live) == "at-a"
-                        && (json(world.live.map { Data($0.utf8) })["mcpOAuth"] as? [String: Bool]) == ["kept": true]
-                        && access(world.copy("b")) == "at-b",
-                     "a signed-out Claude Code is signed in by the swap, and nothing empty replaces a copy")
+        // Signed out: what `claude auth logout` leaves, what is left once
+        // Claude Code removed a login to sign in another, and a login it
+        // ended with its account's keys still beside it.
+        for signedOut in [#"{"coworkRemoteDevice":{"id":"mac"}}"#, #"{"mcpOAuth":{"kept":true},"slackTag":"team"}"#,
+                          #"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"loginEnded":"time_limit"},"mcpOAuth":{"kept":true},"trustedDeviceToken":"device-b","designOauth":{"accessToken":"d-b"}}"#] {
+            world.live = signedOut
+            let machine = json(Data(signedOut.utf8)).filter { ClaudeCodeLogin.machineKeys.contains($0.key) }
+            let switched = world.switcher.switch(to: "acct-a/org-a")
+            let after = json(world.live.map { Data($0.utf8) })
+            suite.expect(switched == .success(.switched) && access(world.live) == "at-a"
+                            && NSDictionary(dictionary: after.filter { ClaudeCodeLogin.machineKeys.contains($0.key) }).isEqual(to: machine)
+                            && after["trustedDeviceToken"] == nil && after["designOauth"] == nil && access(world.copy("b")) == "at-b",
+                         "a signed-out Claude Code is signed in by the swap with this Mac's keys kept, and nothing empty replaces a copy")
+        }
         world.live = nil
         try? Data(#"{"numStartups":7}"#.utf8).write(to: world.configURL)
         suite.expect(world.switcher.switch(to: "acct-b/org-b") == .success(.switched) && access(world.live) == "at-b"
                         && (try? world.adapter.readLive())?.id == "acct-b/org-b" && world.config.contains(#""numStartups":7"#),
                      "without an item or an identity the swap writes both and keeps the rest of the config")
+
+        // Where Claude Code cannot write the Keychain it removes the item
+        // and keeps the login in its file alone.
+        let credentialsFile = ClaudeCodeLogin.credentialsFileURL(home: world.home)
+        try? claudeCredential("b3").write(to: credentialsFile)
+        world.live = nil
+        suite.expect((try? world.adapter.readLive())?.id == "acct-b/org-b" && world.switcher.switch(to: "acct-a/org-a") == .success(.switched)
+                        && access(world.copy("b")) == "at-b3" && world.live == nil
+                        && access(try? String(contentsOf: credentialsFile, encoding: .utf8)) == "at-a",
+                     "a login kept only in Claude Code's file is read from there, captured before the swap, and replaced there alone")
+
+        // A swap that fails puts back what was there: from the file alone,
+        // and from no login at all, no Keychain item is left behind.
+        world.adapter.write = { data, url in
+            if url.lastPathComponent == ".claude.json" { throw AgentLoginError.unreadable("disk full") }
+            try AgentLoginFiles.write(data, to: url)
+        }
+        let fileNow = try? Data(contentsOf: credentialsFile)
+        let fromFile = world.switcher.switch(to: "acct-b/org-b")
+        let fileAfter = try? Data(contentsOf: credentialsFile)
+        try? FileManager.default.removeItem(at: credentialsFile)
+        let fromNothing = world.switcher.switch(to: "acct-b/org-b")
+        world.adapter.write = AgentLoginFiles.write
+        suite.expect(fromFile == .failure(.copyUnavailable("disk full")) && fileAfter == fileNow
+                        && fromNothing == .failure(.copyUnavailable("disk full")) && world.live == nil
+                        && !FileManager.default.fileExists(atPath: credentialsFile.path),
+                     "a failed swap leaves no Keychain item where Claude Code had none")
     }
 
     // MARK: Codex
