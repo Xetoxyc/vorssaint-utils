@@ -101,6 +101,8 @@ extension FeatureStrings {
         case .zhTW: return .zhTW
         case .zhHK: return .zhHK
         case .ar: return .ar
+        // local-build only: the organizer PR has no Dutch, Czech or Catalan table yet.
+        case .nl, .cs, .ca: return .enUS
         }
     }
 }

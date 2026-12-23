@@ -179,7 +179,8 @@ final class MenuBarOrganizerService: ObservableObject {
             guard !launched.isEmpty else { return }
             DispatchQueue.main.async { launched.forEach { self?.applicationLaunched($0) } }
         }
-        accessibilityObserver = Permissions.shared.$accessibility
+        accessibilityObserver = Permissions.shared.$accessibilityScope
+            .map(\.isGranted)
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] granted in self?.accessibilityChanged(granted) }

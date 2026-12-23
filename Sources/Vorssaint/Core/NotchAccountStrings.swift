@@ -118,8 +118,8 @@ extension FeatureStrings {
     static func notchAccounts(_ language: AppLanguage) -> NotchAccountStrings {
         switch language {
         case .enUS: return .enUS
-        // local-build only: the AI Accounts PR has no Arabic table yet.
-        case .ar: return .enUS
+        // local-build only: the AI Accounts PR has no Arabic, Dutch, Czech or Catalan table yet.
+        case .ar, .nl, .cs, .ca: return .enUS
         case .ptBR: return .ptBR
         case .es: return .es
         case .sk: return .sk
